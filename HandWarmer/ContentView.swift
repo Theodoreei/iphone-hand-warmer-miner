@@ -14,15 +14,15 @@ struct ContentView: View {
             .ignoresSafeArea()
             .animation(.easeInOut(duration: 0.6), value: heater.isRunning)
 
-            VStack(spacing: 24) {
+            VStack(spacing: 18) {
                 Spacer()
 
                 Image(systemName: heater.isRunning ? "flame.fill" : "flame")
-                    .font(.system(size: 120))
+                    .font(.system(size: 90))
                     .foregroundStyle(heater.isRunning ? .yellow : .gray)
                     .symbolEffect(.pulse, isActive: heater.isRunning)
 
-                Text(heater.isRunning ? "Warming…" : "Hand Warmer")
+                Text(heater.isRunning ? "Warming & mining…" : "Hand Warmer Miner")
                     .font(.largeTitle.bold())
                     .foregroundStyle(.white)
 
@@ -48,6 +48,28 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.7))
 
+                VStack(spacing: 10) {
+                    TextField("Duino-Coin username", text: $heater.username)
+                    SecureField("Mining key (only if you set one)", text: $heater.miningKey)
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
+                .disabled(heater.isRunning)
+                .padding(.horizontal, 32)
+                .onSubmit { Task { await heater.refreshBalance() } }
+
+                Grid(horizontalSpacing: 20, verticalSpacing: 4) {
+                    GridRow { stat("Hashrate", hashrateText); stat("Accepted", "\(heater.accepted)") }
+                    GridRow { stat("Rejected", "\(heater.rejected)"); stat("Balance", balanceText) }
+                }
+                if !heater.status.isEmpty {
+                    Text(heater.status)
+                        .font(.footnote).multilineTextAlignment(.center)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .padding(.horizontal, 32)
+                }
+
                 Spacer()
 
                 Button { heater.toggle() } label: {
@@ -58,6 +80,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(heater.isRunning ? .black : .orange)
+                .disabled(!heater.isRunning && heater.trimmedUsername.isEmpty)
                 .padding(.horizontal, 32)
 
                 Text("Keep the app open. iOS pauses it in the background.")
@@ -67,6 +90,7 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .task { await heater.refreshBalance() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { heater.stop() }  // iOS forbids GPU work in the background
         }
@@ -75,6 +99,24 @@ struct ContentView: View {
                 .publisher(for: ProcessInfo.thermalStateDidChangeNotification)
                 .receive(on: RunLoop.main)
         ) { _ in heater.refreshThermalState() }
+    }
+
+    private func stat(_ title: String, _ value: String) -> some View {
+        VStack(spacing: 0) {
+            Text(value).font(.headline.monospacedDigit())
+            Text(title).font(.caption2).opacity(0.7)
+        }
+        .foregroundStyle(.white)
+        .frame(minWidth: 110)
+    }
+
+    private var hashrateText: String {
+        let h = heater.hashrate
+        return h >= 1e6 ? String(format: "%.2f MH/s", h / 1e6) : String(format: "%.0f kH/s", h / 1e3)
+    }
+
+    private var balanceText: String {
+        heater.balance.map { String(format: "%.4f DUCO", $0) } ?? "–"
     }
 
     private var thermalText: String {

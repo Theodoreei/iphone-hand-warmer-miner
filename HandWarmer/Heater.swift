@@ -3,7 +3,7 @@ import Foundation
 import Metal
 import UIKit
 
-/// Keeps the CPU (and optionally the GPU) busy with pointless math so the phone warms up.
+/// Mines Duino-Coin on the CPU (and burns the GPU at High) so the phone warms up and earns a little.
 @MainActor
 final class Heater: ObservableObject {
     enum Level: String, CaseIterable, Identifiable {
@@ -11,9 +11,9 @@ final class Heater: ObservableObject {
         var id: String { rawValue }
         var detail: String {
             switch self {
-            case .low: "Half the CPU cores"
-            case .medium: "All CPU cores"
-            case .high: "All CPU cores + GPU"
+            case .low: "Mining on half the CPU cores"
+            case .medium: "Mining on all CPU cores"
+            case .high: "Mining on all CPU cores + GPU heat"
             }
         }
     }
@@ -24,24 +24,47 @@ final class Heater: ObservableObject {
     @Published var level: Level = .medium {
         didSet { if isRunning && oldValue != level { stop(); start() } }
     }
+    @Published var username = UserDefaults.standard.string(forKey: "username") ?? "" {
+        didSet { UserDefaults.standard.set(username, forKey: "username") }
+    }
+    @Published var miningKey = UserDefaults.standard.string(forKey: "miningKey") ?? "" {
+        didSet { UserDefaults.standard.set(miningKey, forKey: "miningKey") }
+    }
+
+    // Mining stats, copied from the worker threads once a second.
+    @Published private(set) var hashrate: Double = 0
+    @Published private(set) var accepted = 0
+    @Published private(set) var rejected = 0
+    @Published private(set) var status = ""
+    @Published private(set) var balance: Double?
 
     private var threads: [Thread] = []
     private let gpu = GPUBurner()
+    private let stats = MinerStats()
+    private var ticker: Timer?
+    private var balanceTask: Task<Void, Never>?
+
+    var trimmedUsername: String { username.trimmingCharacters(in: .whitespaces) }
 
     func toggle() { isRunning ? stop() : start() }
 
     func start() {
-        guard !isRunning else { return }
+        guard !isRunning, !trimmedUsername.isEmpty else { return }
         refreshThermalState()
         // Safety: never start if iOS already says the phone is critically hot.
         guard thermalState != .critical else { autoStopped = true; return }
         autoStopped = false
 
+        stats.reset()
+        stats.setStatus("Connecting…")
+        let config = MinerConfig(username: trimmedUsername,
+                                 miningKey: miningKey.trimmingCharacters(in: .whitespaces))
         let cores = ProcessInfo.processInfo.activeProcessorCount
-        let cpuThreads = level == .low ? max(1, cores / 2) : cores
+        let cpuThreads = min(16, level == .low ? max(1, cores / 2) : cores)  // the pool allows 16
         for i in 0..<cpuThreads {
-            let t = Thread { CPUBurner.run() }
-            t.name = "heater-cpu-\(i)"
+            let stats = stats
+            let t = Thread { DuinoMiner.run(thread: i, config: config, stats: stats) }
+            t.name = "miner-\(i)"
             t.qualityOfService = .userInitiated
             threads.append(t)
         }
@@ -53,6 +76,15 @@ final class Heater: ObservableObject {
         }
         threads.forEach { $0.start() }
 
+        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pullStats() }
+        }
+        balanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshBalance(stopIfUnknown: true)
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
         UIApplication.shared.isIdleTimerDisabled = true  // keep the screen on (also adds heat)
         isRunning = true
     }
@@ -60,8 +92,11 @@ final class Heater: ObservableObject {
     func stop() {
         threads.forEach { $0.cancel() }
         threads.removeAll()
+        ticker?.invalidate(); ticker = nil
+        balanceTask?.cancel(); balanceTask = nil
         UIApplication.shared.isIdleTimerDisabled = false
         isRunning = false
+        hashrate = 0
     }
 
     func refreshThermalState() {
@@ -72,21 +107,36 @@ final class Heater: ObservableObject {
             autoStopped = true
         }
     }
-}
 
-/// Busy-loop on the CPU: independent SIMD multiply-add chains keep the vector units saturated.
-nonisolated enum CPUBurner {
-    nonisolated(unsafe) static var sink: Float = 0  // stops the compiler from deleting the "useless" work
+    private func pullStats() {
+        let s = stats.snapshot()
+        hashrate = s.hashrate
+        accepted = s.accepted
+        rejected = s.rejected
+        status = s.status
+    }
 
-    static func run() {
-        var a = SIMD4<Float>(1, 2, 3, 4), b = a + 1, c = a + 2, d = a + 3
-        let m = SIMD4<Float>(repeating: 0.999_999)
-        let k = SIMD4<Float>(repeating: 0.000_001)
-        while !Thread.current.isCancelled {
-            for _ in 0..<5_000_000 {
-                a = a * m + k; b = b * m + k; c = c * m + k; d = d * m + k
+    /// Reads the wallet balance. Stops mining if the username doesn't exist, so no work is wasted.
+    func refreshBalance(stopIfUnknown: Bool = false) async {
+        let name = trimmedUsername
+        guard !name.isEmpty,
+              let path = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://server.duinocoin.com/users/\(path)"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        guard name == trimmedUsername else { return }
+        if json["success"] as? Bool == true,
+           let result = json["result"] as? [String: Any],
+           let info = result["balance"] as? [String: Any],
+           let value = info["balance"] as? Double {
+            balance = value
+        } else if json["success"] as? Bool == false {
+            balance = nil
+            if stopIfUnknown && isRunning {
+                stop()
+                status = "No Duino-Coin account named \"\(name)\""
             }
-            sink = (a + b + c + d).sum()
         }
     }
 }
